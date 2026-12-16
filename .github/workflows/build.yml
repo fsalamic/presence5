@@ -1,4 +1,4 @@
-name: Build
+name: Build payload
 
 on:
   push:
@@ -10,22 +10,19 @@ on:
 permissions:
   contents: read
 
+env:
+  # Pinned so a new SDK release can't change the build without a commit.
+  SDK_VERSION: v0.50
+
 jobs:
-  build:
-    name: Build (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # The oldest supported Ubuntu, so the Linux binaries also run on
-          # distros with an older glibc than the build machine's.
-          - os: linux
-            runner: ubuntu-22.04
-            exe: ""
-          - os: windows
-            runner: windows-latest
-            exe: ".exe"
-    runs-on: ${{ matrix.runner }}
+  payload:
+    name: Build presence.elf
+    # Runs on the self-hosted Ubuntu VM. Pull requests from other people's
+    # forks are skipped so their code never runs on that machine.
+    if: >
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, ps5-payload]
     defaults:
       run:
         shell: bash
@@ -33,42 +30,44 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: "3.12"
-          enable-cache: true
+      # Installed once on the VM by hand, since the runner has no sudo.
+      - name: Check toolchain
+        run: |
+          missing=0
+          for tool in clang-18 ld.lld-18 make wget unzip; do
+            if ! command -v "$tool" >/dev/null; then
+              echo "::error::$tool is not installed on this runner"
+              missing=1
+            fi
+          done
+          exit $missing
 
-      - name: Install dependencies
-        run: uv sync --locked
+      - name: Install PS5 payload SDK
+        run: |
+          sdk_root="$HOME/.cache/ps5-payload-sdk/$SDK_VERSION"
+          if [ ! -f "$sdk_root/ps5-payload-sdk/toolchain/prospero.mk" ]; then
+            rm -rf "$sdk_root"
+            mkdir -p "$sdk_root"
+            wget -q -O "$RUNNER_TEMP/ps5-payload-sdk.zip" \
+              "https://github.com/ps5-payload-dev/sdk/releases/download/$SDK_VERSION/ps5-payload-sdk.zip"
+            unzip -q "$RUNNER_TEMP/ps5-payload-sdk.zip" -d "$sdk_root"
+          fi
+          echo "PS5_PAYLOAD_SDK=$sdk_root/ps5-payload-sdk" >> "$GITHUB_ENV"
 
-      - name: Build GUI
-        run: >
-          uv run pyinstaller --onefile --windowed --noconfirm
-          --name presence5-${{ matrix.os }}-gui
-          --distpath client/dist --workpath client/build --specpath client/build
-          client/gui.py
-
-      - name: Build CLI
-        run: >
-          uv run pyinstaller --onefile --noconfirm
-          --name presence5-${{ matrix.os }}-cli
-          --distpath client/dist --workpath client/build --specpath client/build
-          client/main.py
-
-      - name: Smoke test CLI
-        run: ./client/dist/presence5-${{ matrix.os }}-cli${{ matrix.exe }} --help
+      - name: Build payload
+        run: make -C payload clean all
 
       - uses: actions/upload-artifact@v7
         with:
-          name: presence5-${{ matrix.os }}
-          path: client/dist/*
+          name: presence5-payload
+          path: payload/presence.elf
           if-no-files-found: error
 
   release:
     name: Draft release
-    needs: build
+    needs: payload
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, ps5-payload]
     permissions:
       contents: write
 
@@ -78,8 +77,7 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # A draft, so the payload can be attached and the notes written before
-      # it goes public.
+      # A draft, so the notes can be written before it goes public.
       - uses: softprops/action-gh-release@v3
         with:
           draft: true
